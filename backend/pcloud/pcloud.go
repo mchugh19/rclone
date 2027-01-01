@@ -1570,6 +1570,23 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		return err
 	}
 
+	if hasher != nil {
+		// A previous failed attempt can leave a half-complete
+		// object with this name, and pCloud can hold more than
+		// one object with the same name in a folder. Remove
+		// stale copies before uploading so the name cannot end
+		// up referring to the partial object.
+		copies, err := o.copies(ctx)
+		if err != nil {
+			return err
+		}
+		if hasStaleCopy(copies, size) {
+			if err := o.removeCopies(ctx); err != nil {
+				return fmt.Errorf("failed to remove stale copies of %v before upload: %w", remote, err)
+			}
+		}
+	}
+
 	if size > int64(o.fs.opt.UploadCutoff) {
 		create, err := uploadCreate(ctx, o.fs, size)
 		if err != nil {
@@ -1668,18 +1685,79 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 }
 
 // deleteSavedObject removes the file an upload has just stored at
-// o's remote, trying a few times: a freshly stored file can take a
-// moment to become visible to the lookup. Used when an upload or
-// its verification fails, so no half complete or unverified file is
-// left behind and the transfer can be retried cleanly.
+// o's remote. Used when an upload or its verification fails, so no
+// half complete or unverified file is left behind and the transfer
+// can be retried cleanly.
 func (o *Object) deleteSavedObject(ctx context.Context) {
-	for range 5 {
-		delObj, err := o.fs.NewObject(ctx, o.remote)
-		if err == nil && delObj != nil {
-			_ = delObj.Remove(ctx)
-			return
+	if err := o.removeCopies(ctx); err != nil {
+		fs.Errorf(o, "failed to remove saved object: %v", err)
+	}
+}
+
+// copies lists every stored object with the same remote name as o.
+// pCloud can hold more than one object with the same name in a
+// folder, for example when a half-complete upload is retried, and
+// a plain name lookup returns whichever copy lists first, so
+// callers which need the name to refer to one known object must
+// check for duplicates.
+func (o *Object) copies(ctx context.Context) ([]*Object, error) {
+	dir := path.Dir(o.remote)
+	if dir == "." {
+		dir = ""
+	}
+	entries, err := o.fs.List(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	var copies []*Object
+	for _, entry := range entries {
+		if obj, ok := entry.(*Object); ok && obj.remote == o.remote {
+			copies = append(copies, obj)
 		}
-		time.Sleep(time.Second)
+	}
+	return copies, nil
+}
+
+// hasStaleCopy reports whether any of copies has a size different
+// from size, which marks it as a leftover from a failed attempt
+// rather than the object about to be uploaded.
+func hasStaleCopy(copies []*Object, size int64) bool {
+	for _, copy := range copies {
+		if copy.Size() != size {
+			return true
+		}
+	}
+	return false
+}
+
+// removeCopiesWait is how long removeCopies waits for deleted
+// copies to stop listing.
+const removeCopiesWait = 30 * time.Second
+
+// removeCopies deletes every stored object with the same remote
+// name as o and waits until none of them list any more. It returns
+// an error if copies are still listed when the wait expires.
+func (o *Object) removeCopies(ctx context.Context) error {
+	deadline := time.Now().Add(removeCopiesWait)
+	for {
+		copies, err := o.copies(ctx)
+		if err != nil {
+			return err
+		}
+		if len(copies) == 0 {
+			return nil
+		}
+		for _, copy := range copies {
+			_ = copy.Remove(ctx)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%d copies of %v still listed after %v", len(copies), o.remote, removeCopiesWait)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(uploadVerifyPollInterval):
+		}
 	}
 }
 
@@ -1695,8 +1773,11 @@ const uploadVerifyPollInterval = 2 * time.Second
 // for a while after the upload call has reported success. Those
 // states, and a listing still showing a previous version of the
 // object, are waited out up to the upload_verification_wait limit.
-// If the object cannot be verified within the limit then an error
-// is returned and the upload is treated as failed.
+// Verification only passes when exactly one copy of the object is
+// stored and it matches, as a second copy left by a failed attempt
+// means the name does not reliably refer to the uploaded data. If
+// the object cannot be verified within the limit then an error is
+// returned and the upload is treated as failed.
 func (o *Object) verifyUpload(ctx context.Context, size int64, sums map[hash.Type]string) error {
 	hashType, wantHash, err := strongestHash(sums)
 	if err != nil {
@@ -1707,22 +1788,30 @@ func (o *Object) verifyUpload(ctx context.Context, size int64, sums map[hash.Typ
 	var lastErr error
 	lastSize := int64(-1)
 	lastHash := ""
+	lastCopies := 0
 	for {
-		stored, err := o.fs.NewObject(ctx, o.remote)
+		copies, err := o.copies(ctx)
 		if err != nil {
 			lastErr = err
 		} else {
-			lastSize = stored.Size()
-			lastHash, err = stored.Hash(ctx, hashType)
-			if err != nil {
-				lastErr = err
-				lastHash = ""
-			} else if checkUploadedObject(size, lastSize, wantHash, lastHash) {
-				fs.Debugf(o, "verified upload: size %d, %s %s", size, hashType, lastHash)
-				return nil
+			lastCopies = len(copies)
+			if lastCopies == 1 {
+				stored := copies[0]
+				lastSize = stored.Size()
+				lastHash, err = stored.Hash(ctx, hashType)
+				if err != nil {
+					lastErr = err
+					lastHash = ""
+				} else if checkUploadedObject(size, lastSize, wantHash, lastHash) {
+					fs.Debugf(o, "verified upload: size %d, %s %s", size, hashType, lastHash)
+					return nil
+				}
 			}
 		}
 		if time.Now().After(deadline) {
+			if lastCopies > 1 {
+				return fmt.Errorf("upload verification failed: %d copies of the object are stored after %v, uploaded size %d and %s %q", lastCopies, wait, size, hashType, wantHash)
+			}
 			if lastSize >= 0 {
 				return fmt.Errorf("upload verification failed: stored object has size %d and %s %q after %v, uploaded size %d and %s %q", lastSize, hashType, lastHash, wait, size, hashType, wantHash)
 			}
