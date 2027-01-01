@@ -71,6 +71,28 @@ func TestCheckUploadedObject(t *testing.T) {
 	}
 }
 
+// TestHasStaleCopy checks the stale-copy detection used before a
+// verified upload.
+func TestHasStaleCopy(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		copies []*Object
+		size   int64
+		want   bool
+	}{
+		{"no copies", nil, 100, false},
+		{"one copy same size", []*Object{{size: 100, hasMetaData: true}}, 100, false},
+		{"one copy smaller", []*Object{{size: 99, hasMetaData: true}}, 100, true},
+		{"one copy larger", []*Object{{size: 101, hasMetaData: true}}, 100, true},
+		{"partial alongside full copy", []*Object{{size: 100, hasMetaData: true}, {size: 12, hasMetaData: true}}, 100, true},
+		{"two copies same size", []*Object{{size: 100, hasMetaData: true}, {size: 100, hasMetaData: true}}, 100, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, hasStaleCopy(test.copies, test.size))
+		})
+	}
+}
+
 // TestStrongestHash checks the verification hash selection.
 func TestStrongestHash(t *testing.T) {
 	hashType, sum, err := strongestHash(map[hash.Type]string{
